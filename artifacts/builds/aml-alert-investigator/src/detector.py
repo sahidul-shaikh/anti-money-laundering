@@ -1,27 +1,23 @@
-"""Actimize AML-STR structuring rule AML-STR-CCE-INN-A-D01-DST.
+"""AML-STR-CCE-INN-A-D01-DST structuring detector.
 
-Rule as implemented:
-- Only credits count. Direction is compared case-insensitively with surrounding
-  whitespace ignored, so "credit", "CREDIT" and " Credit " all count. Debits are
-  dropped before any window is evaluated.
-- A transaction qualifies when lower_bound <= amount <= upper_bound (both inclusive).
-- A window of window_days spans window_days calendar days inclusive, so the
-  last qualifying item must satisfy (date - first_date).days < window_days.
-- The rule fires when some window holds at least `occurrences` qualifying items.
-  The earliest such window is reported; its refs are in date order, with ties
-  kept in input order.
-- window_start and window_end are the dates of the first and last qualifying
-  items in the reported window, as ISO-8601 strings (YYYY-MM-DD). Input dates
-  remain YYYYMMDD.
-- total is the sum of the amounts of the reported window, rounded to cents.
-- When the rule does not fire: detected is False, occurrences is the largest
-  qualifying count found in any window, window_start and window_end are None,
-  refs is empty and total is 0.0.
+Flags a run of structured transactions: at least `occurrences` transactions
+whose amount lies within [lower_bound, upper_bound] (both inclusive), in the
+inbound direction, dated within one window of `window_days` calendar days
+(start date through start + window_days - 1, both inclusive).
+
+Rule order: direction filter, then amount bounds, then occurrence count per
+window. The earliest window that meets the count fires. Transactions are
+processed in date order; equal dates keep their input order.
 """
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
-DATE_FORMAT = "%Y%m%d"
+INBOUND = {"in", "inbound", "credit", "deposit"}
+
+
+def _day(value) -> date:
+    """Parse a YYYYMMDD value (string or int) into a date."""
+    return datetime.strptime(str(value), "%Y%m%d").date()
 
 
 def detect_structuring(
@@ -31,56 +27,46 @@ def detect_structuring(
     occurrences: int = 3,
     window_days: int = 14,
 ) -> dict:
-    """Flag a run of near-threshold credits reaching `occurrences` within `window_days`."""
-    qualifying = sorted(
-        (
-            t
-            for t in transactions
-            if _is_credit(t)
-            and lower_bound <= float(t["amount"]) <= upper_bound
-        ),
-        key=lambda t: t["date"],
-    )
-    days = [datetime.strptime(t["date"], DATE_FORMAT).date() for t in qualifying]
+    """Return the structuring verdict for one alert's transactions.
 
-    max_count = 0
-    found = None
-    for start in range(len(qualifying)):
-        end = _window_end(days, start, window_days)
-        max_count = max(max_count, end - start)
-        if found is None and end - start >= occurrences:
-            found = (start, end)
+    Detected result: window_start and window_end are the ISO-8601 (YYYY-MM-DD)
+    dates of the first and last qualifying transaction in the firing window;
+    refs are those transactions' refs in date order; total is their amount sum
+    to 2 dp; occurrences is the number of qualifying transactions in the window.
 
-    if found is None:
-        return {
-            "detected": False,
-            "occurrences": max_count,
-            "window_start": None,
-            "window_end": None,
-            "refs": [],
-            "total": 0.0,
-        }
+    Not-detected result: the same keys, with window_start and window_end None,
+    refs empty, total 0.0, and occurrences set to the largest qualifying count
+    found in any window (0 if no transaction qualifies).
+    """
+    hits = [
+        t
+        for t in transactions
+        if str(t["direction"]).strip().lower() in INBOUND
+        and lower_bound <= float(t["amount"]) <= upper_bound
+    ]
+    hits.sort(key=lambda t: _day(t["date"]))
 
-    start, end = found
-    window = qualifying[start:end]
+    best = 0
+    span = timedelta(days=window_days)
+    for i, first in enumerate(hits):
+        start = _day(first["date"])
+        window = [t for t in hits[i:] if _day(t["date"]) - start < span]
+        best = max(best, len(window))
+        if len(window) >= occurrences:
+            return {
+                "detected": True,
+                "occurrences": len(window),
+                "window_start": _day(window[0]["date"]).isoformat(),
+                "window_end": _day(window[-1]["date"]).isoformat(),
+                "refs": [t["ref"] for t in window],
+                "total": round(sum(float(t["amount"]) for t in window), 2),
+            }
+
     return {
-        "detected": True,
-        "occurrences": len(window),
-        "window_start": days[start].isoformat(),
-        "window_end": days[end - 1].isoformat(),
-        "refs": [t["ref"] for t in window],
-        "total": round(sum(float(t["amount"]) for t in window), 2),
+        "detected": False,
+        "occurrences": best,
+        "window_start": None,
+        "window_end": None,
+        "refs": [],
+        "total": 0.0,
     }
-
-
-def _is_credit(txn: dict) -> bool:
-    """True when the transaction direction is credit, ignoring case and surrounding spaces."""
-    return str(txn["direction"]).strip().lower() == "credit"
-
-
-def _window_end(days: list, start: int, window_days: int) -> int:
-    """Index one past the last item within window_days calendar days of days[start]."""
-    end = start
-    while end < len(days) and (days[end] - days[start]).days < window_days:
-        end += 1
-    return end
